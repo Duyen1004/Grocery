@@ -1,10 +1,14 @@
 package com.example.localpos.modules.pos.service;
 
+import com.example.localpos.enums.DiscountType;
 import com.example.localpos.enums.OrderStatus;
 import com.example.localpos.enums.PaymentMethod;
 import com.example.localpos.enums.PaymentStatus;
 import com.example.localpos.common.response.PageResponse;
+import com.example.localpos.modules.crm.entity.Customer;
+import com.example.localpos.modules.crm.entity.Voucher;
 import com.example.localpos.modules.crm.repository.CustomerRepository;
+import com.example.localpos.modules.crm.repository.VoucherRepository;
 import com.example.localpos.modules.hr.repository.EmployeeRepository;
 import com.example.localpos.modules.inventory.entity.InventoryBatch;
 import com.example.localpos.modules.inventory.repository.InventoryBatchRepository;
@@ -92,6 +96,7 @@ public class OrderServiceImpl implements OrderService {
     private final ProductUnitRepository productUnitRepository;
     private final InventoryBatchRepository inventoryBatchRepository;
     private final PaymentRepository paymentRepository;
+    private final VoucherRepository voucherRepository;
     private final ObjectMapper objectMapper;
     private final RestTemplate restTemplate = new RestTemplate();
 
@@ -116,6 +121,39 @@ public class OrderServiceImpl implements OrderService {
         order.setStatus(OrderStatus.PENDING);
         order.setPaymentMethod(PaymentMethod.CASH);
         order.setCreatedAt(Instant.now());
+
+        return orderRepository.save(order);
+    }
+
+    @Override
+    @Transactional
+    public void cancelOrder(Long orderId) {
+        Order order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new RuntimeException("Khong tim thay don hang ID: " + orderId));
+        if (order.getStatus() != OrderStatus.PENDING) {
+            throw new RuntimeException("Chi co the huy don hang dang cho");
+        }
+        order.setStatus(OrderStatus.CANCELLED);
+        orderRepository.save(order);
+    }
+
+    @Override
+    @Transactional
+    public Order updateCustomer(Long orderId, Long customerId) {
+        Order order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new RuntimeException("Khong tim thay don hang ID: " + orderId));
+
+        if (order.getStatus() != OrderStatus.PENDING) {
+            throw new RuntimeException("Chi co the cap nhat don hang dang cho");
+        }
+
+        if (customerId == null) {
+            order.setCustomer(null);
+        } else {
+            Customer c = customerRepository.findById(customerId)
+                    .orElseThrow(() -> new RuntimeException("Khong tim thay khach hang ID: " + customerId));
+            order.setCustomer(c);
+        }
 
         return orderRepository.save(order);
     }
@@ -198,9 +236,65 @@ public class OrderServiceImpl implements OrderService {
             throw new RuntimeException("Don hang trong, khong the thanh toan");
         }
 
-        PaymentMethod method = request.getPaymentMethod() != null ? request.getPaymentMethod() : PaymentMethod.CASH;
+        // 1. Recalculate base total
+        recalculateOrderFinancials(order);
+
+        BigDecimal total = order.getTotalAmount();
+
+        // 2. Apply voucher
+        BigDecimal voucherDiscount = applyVoucher(order, request.getVoucherId());
+
+        // 3. Apply loyalty points
+        if (request.getCustomerId() != null) {
+            Customer customer = customerRepository
+                    .findById(request.getCustomerId())
+                    .orElseThrow();
+
+            order.setCustomer(customer);
+        }
+        BigDecimal pointsDiscount = applyPoints(order, request.getUsedPoints());
+
+        // 4. Final amount
+        BigDecimal finalAmount = total
+                .subtract(voucherDiscount)
+                .subtract(pointsDiscount);
+
+        if (finalAmount.compareTo(BigDecimal.ZERO) < 0) {
+            finalAmount = BigDecimal.ZERO;
+        }
+
+        order.setDiscountAmount(voucherDiscount.add(pointsDiscount));
+        order.setFinalAmount(finalAmount);
+
+        // 5. Validate amountPaid
+        BigDecimal amountPaid = request.getAmountPaid() != null
+                ? request.getAmountPaid()
+                : BigDecimal.ZERO;
+
+        if (amountPaid.compareTo(finalAmount) < 0) {
+            throw new RuntimeException("Khach chua thanh toan du tien");
+        }
+
+        PaymentMethod method = request.getPaymentMethod() != null
+                ? request.getPaymentMethod()
+                : PaymentMethod.CASH;
+
+        // 6. Finalize order
         finalizeOrder(order, method);
-        upsertPayment(order, method, request.getAmountPaid(), "MANUAL-" + order.getOrderCode(), null, PaymentStatus.SUCCESS);
+        if (request.getVoucherId() != null && !request.getVoucherId().trim().isEmpty()) {
+            Voucher voucher = voucherRepository.findByCode(request.getVoucherId())
+                    .orElseThrow(() -> new RuntimeException("Voucher khong ton tai"));
+            increaseVoucherUsage(voucher);
+        }
+
+        // 7. Save payment
+        upsertPayment(order, method, amountPaid,
+                "MANUAL-" + order.getOrderCode(),
+                null,
+                PaymentStatus.SUCCESS);
+
+        // 8. Reward points
+        rewardPoints(order);
 
         return order;
     }
@@ -312,6 +406,24 @@ public class OrderServiceImpl implements OrderService {
         }
 
         try {
+            // Find the active PayOS order code from the latest pending payment
+            Payment pending = paymentRepository
+                    .findTopByOrder_IdAndPaymentMethodAndStatusOrderByCreatedAtDesc(
+                            order.getId(),
+                            PaymentMethod.QR_CODE,
+                            PaymentStatus.PENDING
+                    ).orElse(null);
+
+            long payOsOrderCode = orderId;
+            if (pending != null && pending.getPaymentPayload() != null) {
+                try {
+                    JsonNode node = objectMapper.readTree(pending.getPaymentPayload());
+                    if (node.has("payOsOrderCode")) {
+                        payOsOrderCode = node.path("payOsOrderCode").asLong(orderId);
+                    }
+                } catch (Exception ignored) {}
+            }
+
             HttpHeaders headers = new HttpHeaders();
             headers.set("x-client-id", payOsClientId.trim());
             headers.set("x-api-key", payOsApiKey.trim());
@@ -355,6 +467,131 @@ public class OrderServiceImpl implements OrderService {
         return orderRepository.findTop20ByStatusOrderByCreatedAtDesc(OrderStatus.PENDING);
     }
 
+    private BigDecimal applyLoyaltyPoints(Order order, Integer usedPoints) {
+        if (usedPoints == null || usedPoints <= 0) return BigDecimal.ZERO;
+
+        if (order.getCustomer() == null) {
+            throw new RuntimeException("Khong co khach hang de su dung points");
+        }
+
+        var customer = order.getCustomer();
+
+        if (customer.getLoyaltyPoints() < usedPoints) {
+            throw new RuntimeException("Khong du diem");
+        }
+
+        // 1 point = 1000đ (tuỳ bạn define)
+        BigDecimal discount = BigDecimal.valueOf(usedPoints * 1000);
+
+        // Trừ điểm
+        customer.setLoyaltyPoints(customer.getLoyaltyPoints() - usedPoints);
+        customerRepository.save(customer);
+
+        return discount;
+    }
+
+    private void rewardPoints(Order order) {
+        if (order.getCustomer() == null) return;
+
+        var customer = order.getCustomer();
+
+        BigDecimal finalAmount = order.getFinalAmount();
+
+        int earnedPoints = finalAmount
+                .divide(BigDecimal.valueOf(10000), java.math.RoundingMode.DOWN)
+                .intValue();
+
+        if (earnedPoints > 0) {
+            customer.setLoyaltyPoints(
+                    customer.getLoyaltyPoints() + earnedPoints
+            );
+            customerRepository.save(customer);
+        }
+    }
+
+    private BigDecimal applyVoucher(Order order, String voucherId) {
+
+        if (voucherId == null || voucherId.trim().isEmpty()) return BigDecimal.ZERO;
+
+        Voucher voucher = voucherRepository.findByCode(voucherId)
+                .orElseThrow(() -> new RuntimeException("Voucher khong ton tai"));
+
+        // ===== 1. ACTIVE =====
+        if (!Boolean.TRUE.equals(voucher.getIsActive())) {
+            throw new RuntimeException("Voucher khong hoat dong");
+        }
+
+        Instant now = Instant.now();
+
+        // ===== 2. DATE VALID =====
+        if (voucher.getStartDate() != null && now.isBefore(voucher.getStartDate())) {
+            throw new RuntimeException("Voucher chua bat dau");
+        }
+
+        if (voucher.getEndDate() != null && now.isAfter(voucher.getEndDate())) {
+            throw new RuntimeException("Voucher da het han");
+        }
+
+        // ===== 3. QUANTITY LIMIT =====
+        int used = voucher.getQuantityUsed() != null ? voucher.getQuantityUsed() : 0;
+        int limit = voucher.getQuantityLimit() != null ? voucher.getQuantityLimit() : Integer.MAX_VALUE;
+
+        if (used >= limit) {
+            throw new RuntimeException("Voucher da het luot su dung");
+        }
+
+        // ===== 4. MIN ORDER =====
+        BigDecimal total = order.getTotalAmount() != null
+                ? order.getTotalAmount()
+                : BigDecimal.ZERO;
+
+        if (voucher.getMinOrderValue() != null &&
+                total.compareTo(voucher.getMinOrderValue()) < 0) {
+            throw new RuntimeException("Don hang chua dat gia tri toi thieu");
+        }
+
+        // ===== 5. CALCULATE DISCOUNT =====
+        BigDecimal discount;
+
+        if (voucher.getDiscountType() == DiscountType.PERCENTAGE) {
+
+            discount = total.multiply(voucher.getDiscountValue())
+                    .divide(BigDecimal.valueOf(100), java.math.RoundingMode.HALF_UP);
+
+        } else {
+            discount = voucher.getDiscountValue();
+        }
+
+        // ===== 6. CLAMP =====
+        if (discount.compareTo(total) > 0) {
+            discount = total;
+        }
+
+        return discount;
+    }
+    private BigDecimal applyPoints(Order order, int usedPoints) {
+
+        if (usedPoints <= 0) return BigDecimal.ZERO;
+
+        Customer customer = order.getCustomer();
+
+        if (customer == null) {
+            throw new RuntimeException("Khong co khach hang de su dung points");
+        }
+
+        if (customer.getLoyaltyPoints() < usedPoints) {
+            throw new RuntimeException("Khong du diem");
+        }
+
+        // ví dụ: 1 điểm = 1000đ
+        return BigDecimal.valueOf(usedPoints * 1000);
+    }
+    private void increaseVoucherUsage(Voucher voucher) {
+        voucher.setQuantityUsed(
+                (voucher.getQuantityUsed() == null ? 0 : voucher.getQuantityUsed()) + 1
+        );
+        voucherRepository.save(voucher);
+    }
     @Override
     public PageResponse<OrderAdminResponse> searchOrdersForAdmin(
             Instant fromTime,
@@ -564,6 +801,7 @@ public class OrderServiceImpl implements OrderService {
                 .qrCode(qrCode)
                 .checkoutUrl(checkoutUrl)
                 .provider("PAYOS")
+                .payOsOrderCode(payOsOrderCode)
                 .build();
     }
 
