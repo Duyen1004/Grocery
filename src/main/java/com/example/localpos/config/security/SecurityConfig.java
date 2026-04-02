@@ -137,13 +137,34 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/products/units/product/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/categories/tree/active").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/promotions/filter/active").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/brand").permitAll()
+
 
                         // Employee self/profile read (all staff roles)
                         .requestMatchers(HttpMethod.GET, "/api/v1/employees/*", "/api/v1/employees/username/**")
                         .hasAnyRole("ADMIN", "STORE_MANAGER", "INVENTORY_STAFF", "CASHIER")
 
-                        // HR management (ADMIN only)
-                        .requestMatchers("/api/v1/shifts/**", "/api/v1/work-schedules/**")
+                        // HR shift templates (ADMIN only)
+                        .requestMatchers("/api/v1/shifts/**")
+                        .hasRole("ADMIN")
+
+                        // Shift attendance actions (all staff, with per-assignment checks in service)
+                        .requestMatchers(
+                                HttpMethod.PATCH,
+                                "/api/v1/work-schedules/*/check-in",
+                                "/api/v1/work-schedules/*/check-out",
+                                "/api/v1/work-schedules/*/opening-cash",
+                                "/api/v1/work-schedules/*/mark-present",
+                                "/api/v1/work-schedules/*/mark-absent"
+                        )
+                        .hasAnyRole("ADMIN", "STORE_MANAGER", "INVENTORY_STAFF", "CASHIER")
+
+                        // View schedules for staff
+                        .requestMatchers(HttpMethod.GET, "/api/v1/work-schedules/**")
+                        .hasAnyRole("ADMIN", "STORE_MANAGER", "INVENTORY_STAFF", "CASHIER")
+
+                        // Schedule management (ADMIN only)
+                        .requestMatchers("/api/v1/work-schedules/**")
                         .hasRole("ADMIN")
 
                         .requestMatchers("/api/v1/employees/**")

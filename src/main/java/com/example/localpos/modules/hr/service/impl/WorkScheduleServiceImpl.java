@@ -12,6 +12,9 @@ import com.example.localpos.modules.hr.repository.WorkScheduleRepository;
 import com.example.localpos.modules.hr.service.WorkScheduleService;
 import jakarta.persistence.EntityNotFoundException;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -74,6 +77,23 @@ public class WorkScheduleServiceImpl implements WorkScheduleService {
     private Shift getShiftOrThrow(Long id) {
         return shiftRepository.findById(id)
                 .orElseThrow(() -> new EntityNotFoundException("Shift not found with id: " + id));
+    }
+
+    private Employee getCurrentEmployeeOrThrow() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || authentication.getName() == null || authentication.getName().isBlank()) {
+            throw new AccessDeniedException("Unauthorized");
+        }
+
+        return employeeRepository.findByUsername(authentication.getName())
+                .orElseThrow(() -> new AccessDeniedException("Current employee not found"));
+    }
+
+    private void assertAssignedEmployee(WorkSchedule ws) {
+        Employee current = getCurrentEmployeeOrThrow();
+        if (!ws.getEmployee().getId().equals(current.getId())) {
+            throw new AccessDeniedException("You are not assigned to this shift");
+        }
     }
 
     private void validateDateRange(LocalDate from, LocalDate to) {
@@ -294,6 +314,10 @@ public class WorkScheduleServiceImpl implements WorkScheduleService {
     @Transactional
     public WorkScheduleResponseDTO checkIn(Long id, Instant checkInTime) {
         WorkSchedule ws = getScheduleOrThrow(id);
+        assertAssignedEmployee(ws);
+        if (ws.getOpeningCash() == null) {
+            throw new IllegalArgumentException("Opening cash must be updated before check-in");
+        }
         ws.setCheckInTime(checkInTime);
         ws.setIsPresent(true);
         return toDTO(workScheduleRepository.save(ws));
@@ -303,6 +327,7 @@ public class WorkScheduleServiceImpl implements WorkScheduleService {
     @Transactional
     public WorkScheduleResponseDTO checkOut(Long id, Instant checkOutTime, BigDecimal closingCash) {
         WorkSchedule ws = getScheduleOrThrow(id);
+        assertAssignedEmployee(ws);
         if (closingCash == null) {
             throw new IllegalArgumentException("Closing cash is required when checking out");
         }
@@ -320,6 +345,7 @@ public class WorkScheduleServiceImpl implements WorkScheduleService {
     @Transactional
     public WorkScheduleResponseDTO updateOpeningCash(Long id, BigDecimal openingCash) {
         WorkSchedule ws = getScheduleOrThrow(id);
+        assertAssignedEmployee(ws);
         if (openingCash == null) {
             throw new IllegalArgumentException("Opening cash is required");
         }
@@ -332,6 +358,7 @@ public class WorkScheduleServiceImpl implements WorkScheduleService {
     @Transactional
     public WorkScheduleResponseDTO markPresent(Long id) {
         WorkSchedule ws = getScheduleOrThrow(id);
+        assertAssignedEmployee(ws);
         ws.setIsPresent(true);
         return toDTO(workScheduleRepository.save(ws));
     }
@@ -340,6 +367,7 @@ public class WorkScheduleServiceImpl implements WorkScheduleService {
     @Transactional
     public WorkScheduleResponseDTO markAbsent(Long id) {
         WorkSchedule ws = getScheduleOrThrow(id);
+        assertAssignedEmployee(ws);
         ws.setIsPresent(false);
         return toDTO(workScheduleRepository.save(ws));
     }

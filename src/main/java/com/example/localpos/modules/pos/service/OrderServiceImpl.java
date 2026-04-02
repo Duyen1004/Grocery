@@ -428,7 +428,6 @@ public class OrderServiceImpl implements OrderService {
             headers.set("x-client-id", payOsClientId.trim());
             headers.set("x-api-key", payOsApiKey.trim());
 
-            long payOsOrderCode = resolvePayOsOrderCodeForSync(orderId);
             String url = safeText(payOsApiUrl).replaceAll("/+$", "") + "/v2/payment-requests/" + payOsOrderCode;
             ResponseEntity<JsonNode> response = restTemplate.exchange(
                     url,
